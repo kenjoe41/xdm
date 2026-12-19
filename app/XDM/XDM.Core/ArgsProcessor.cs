@@ -36,6 +36,16 @@ namespace XDM.Core
                     ApplicationContext.VideoTracker.ClearVideoList();
                     return;
                 }
+                if (args.ContainsKey("--restore-window"))
+                {
+                    // Sent by a second launch (e.g. clicking the desktop
+                    // launcher while XDM is hidden in the background).
+                    ApplicationContext.Application.RunOnUiThread(() =>
+                    {
+                        ApplicationContext.MainWindow.ShowAndActivate();
+                    });
+                    return;
+                }
                 if (args.ContainsKey("--url") && args["--url"].Count == 1)
                 {
                     var url = args["--url"][0];

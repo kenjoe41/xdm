@@ -15,6 +15,14 @@ namespace XDM.Core
         public static Mutex GlobalMutex;
         public static void Ensure()
         {
+            // Ensure() is called early from the UI entry point and again from
+            // ApplicationContext.Configurer().Configure(). Without this guard
+            // the second call opens the mutex we just created ourselves and
+            // treats this very process as a second instance.
+            if (GlobalMutex != null)
+            {
+                return;
+            }
             try
             {
                 using var mutex = Mutex.OpenExisting(@"Global\XDM_Active_Instance");

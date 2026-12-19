@@ -19,6 +19,23 @@ namespace XDM.GtkUI
 
         static void Main(string[] args)
         {
+            // Check single-instance before GTK/ApplicationCore are created.
+            // ApplicationCore starts the local IPC listener on port 8597 and
+            // Gtk.Application registers the "xdm-app" application id; doing
+            // either in a second process crashes instead of forwarding its
+            // arguments to the running instance (which is what made clicking
+            // the launcher fail while XDM was already running in background).
+            SingleInstance.Ensure();
+
+            // This GTK build does not get a usable window on Wayland in all
+            // setups; when XWayland is available, use it. The variable is
+            // read by GDK when GTK initialises.
+            if (string.IsNullOrEmpty(Environment.GetEnvironmentVariable("GDK_BACKEND")) &&
+                !string.IsNullOrEmpty(Environment.GetEnvironmentVariable("WAYLAND_DISPLAY")) &&
+                !string.IsNullOrEmpty(Environment.GetEnvironmentVariable("DISPLAY")))
+            {
+                Environment.SetEnvironmentVariable("GDK_BACKEND", "x11");
+            }
             Config.LoadConfig();
             var debugMode = Environment.GetEnvironmentVariable("XDM_DEBUG_MODE");
             if (!string.IsNullOrEmpty(debugMode) && debugMode == "1")
