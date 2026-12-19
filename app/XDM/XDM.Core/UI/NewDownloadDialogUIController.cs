@@ -1,8 +1,12 @@
 ﻿using System;
-using System.Linq;
 using System.Collections.Generic;
+using System.IO;
+using System.Linq;
+using System.Threading;
+using System.Threading.Tasks;
+using TraceLog;
 using Translations;
-using XDM.Core;
+using XDM.Core.Clients.Http;
 using XDM.Core.Downloader;
 using XDM.Core.Downloader.Progressive.SingleHttp;
 using XDM.Core.Util;
@@ -11,10 +15,28 @@ namespace XDM.Core.UI
 {
     public class NewDownloadDialogUIController
     {
+        private const int UrlProbeDelayMs = 450;
+        private const int UrlProbeTimeoutSeconds = 15;
+
+        private sealed class DownloadDialogState
+        {
+            public string BaseFileName = string.Empty;
+            public string AutoFileName = string.Empty;
+            public CancellationTokenSource? UrlProbeCts;
+            public bool Closed;
+        }
+
         public static void CreateAndShowDialog(INewDownloadDialog window, Message? message = null,
             Action? destroyCallback = null)
         {
-            window.DestroyEvent += (_, _) => destroyCallback?.Invoke();
+            var state = new DownloadDialogState();
+            window.DestroyEvent += (_, _) =>
+            {
+                state.Closed = true;
+                CancelProbe(state);
+                destroyCallback?.Invoke();
+            };
+
             window.SetFolderValues(CommonUtils.GetFolderValues());
             if (Config.Instance.FolderSelectionMode == FolderSelectionMode.Auto)
             {
@@ -34,13 +56,14 @@ namespace XDM.Core.UI
                 }
             }
 
-            var fileName = string.Empty;
+            var messageFileName = message != null ? GetFileNameFromMessage(message) : null;
 
             if (message != null)
             {
                 window.Url = message.Url;
-                fileName = FileHelper.SanitizeFileName(message.File ?? FileHelper.GetFileName(new Uri(message.Url)));
-                window.SelectedFileName = fileName;
+                var fileName = messageFileName
+                    ?? FileHelper.SanitizeFileName(FileHelper.GetFileName(new Uri(message.Url)));
+                SetAutoFileName(window, state, fileName ?? string.Empty, true);
 
                 var contentLength = 0L;
                 var header = message.GetResponseHeaderFirstValue("Content-Length");
@@ -60,20 +83,36 @@ namespace XDM.Core.UI
                 if (!string.IsNullOrEmpty(url))
                 {
                     window.Url = url;
-                    window.SelectedFileName = FileHelper.SanitizeFileName(FileHelper.GetFileName(new Uri(url)));
+                    var fileName = FileHelper.SanitizeFileName(FileHelper.GetFileName(new Uri(url)));
+                    SetAutoFileName(window, state, fileName ?? string.Empty, true);
                 }
-                window.UrlChangedEvent += (sender, args) =>
-                {
-                    if (Helpers.IsUriValid(window.Url))
-                    {
-                        window.SelectedFileName = FileHelper.SanitizeFileName(FileHelper.GetFileName(new Uri(window.Url)));
-                        fileName = window.SelectedFileName;
-                    }
-                };
             }
+
+            window.UrlChangedEvent += (sender, args) =>
+            {
+                if (!Helpers.IsUriValid(window.Url))
+                {
+                    CancelProbe(state);
+                    return;
+                }
+                var baseName = FileHelper.SanitizeFileName(FileHelper.GetFileName(new Uri(window.Url)));
+                SetAutoFileName(window, state, baseName ?? string.Empty, true);
+                ScheduleUrlProbe(window, state, message);
+            };
 
             window.FileBrowsedEvent += CommonUtils.OnFileBrowsed;
             window.DropdownSelectionChangedEvent += CommonUtils.OnDropdownSelectionChanged;
+            window.FileBrowsedEvent += (_, _) => RefreshUniqueFileName(window, state);
+            window.DropdownSelectionChangedEvent += (_, _) => RefreshUniqueFileName(window, state);
+
+            // Probe the URL right away for the common case where a server sends a
+            // Content-Disposition filename, unless the browser message already
+            // carried one.
+            if (!string.IsNullOrEmpty(window.Url) && Helpers.IsUriValid(window.Url)
+                && messageFileName == null)
+            {
+                ScheduleUrlProbe(window, state, message);
+            }
 
             window.UrlBlockedEvent += (sender, args) =>
             {
@@ -92,12 +131,12 @@ namespace XDM.Core.UI
 
             window.DownloadClicked += (a, b) =>
             {
-                OnDownloadClicked(window, fileName, CommonUtils.SelectedFolderFromIndex(window.SeletedFolderIndex), message, true);
+                OnDownloadClicked(window, state.AutoFileName, CommonUtils.SelectedFolderFromIndex(window.SeletedFolderIndex), message, true);
             };
 
             window.DownloadLaterClicked += (a, b) =>
             {
-                OnDownloadClicked(window, fileName, CommonUtils.SelectedFolderFromIndex(window.SeletedFolderIndex), message, false, b.QueueId);
+                OnDownloadClicked(window, state.AutoFileName, CommonUtils.SelectedFolderFromIndex(window.SeletedFolderIndex), message, false, b.QueueId);
             };
 
             window.QueueSchedulerClicked += (s, e) =>
@@ -108,48 +147,206 @@ namespace XDM.Core.UI
             window.ShowWindow();
         }
 
-        //public static void CreateAndShowDialog(IApp ApplicationContext.Core, IAppUI appUi, INewDownloadDialogSkeleton window)
-        //{
-        //    window.FolderSelectionMode = Config.FolderSelectionMode;
-        //    window.ConflictResolution = Config.FileConflictResolution;
-        //    var url = appUi.GetUrlFromClipboard();
-        //    if (url != null)
-        //    {
-        //        window.Url = url;
-        //        window.File = FileHelper.GetFileName(new Uri(url));
-        //    }
-        //    var file = string.Empty;
-        //    window.UrlChangedEvent += (sender, args) =>
-        //    {
-        //        if (Helpers.IsUriValid(window.Url))
-        //        {
-        //            window.File = FileHelper.GetFileName(new Uri(window.Url));
-        //            file = window.File;
-        //        }
-        //    };
+        private static string? GetFileNameFromMessage(Message message)
+        {
+            if (!string.IsNullOrEmpty(message.File))
+            {
+                return FileHelper.SanitizeFileName(message.File);
+            }
+            var disposition = message.GetResponseHeaderFirstValue("Content-Disposition")
+                ?? message.GetResponseHeaderFirstValue("content-disposition");
+            if (!string.IsNullOrEmpty(disposition))
+            {
+                var name = WebRequestExtensions.GetContentDispositionFileName(disposition);
+                if (!string.IsNullOrEmpty(name))
+                {
+                    return FileHelper.SanitizeFileName(name);
+                }
+            }
+            return null;
+        }
 
-        //    string selectedFolder = null;
-        //    window.BrowseClicked += (a, b) =>
-        //    {
-        //        var selectedFile = window.SelectFile();
-        //        if (selectedFile != null)
-        //        {
-        //            CommonUtils.GetFolder(selectedFile, window, ref selectedFolder);
-        //        }
-        //    };
+        private static string GetDownloadFolder(INewDownloadDialog window, string fileName)
+        {
+            var folder = CommonUtils.SelectedFolderFromIndex(window.SeletedFolderIndex);
+            if (string.IsNullOrEmpty(folder))
+            {
+                folder = FileHelper.GetDownloadFolderByFileName(fileName);
+            }
+            if (string.IsNullOrEmpty(folder))
+            {
+                folder = Config.Instance.DefaultDownloadFolder;
+            }
+            return folder ?? string.Empty;
+        }
 
-        //    window.DownloadClicked += (a, b) =>
-        //    {
-        //        OnDownloadClicked(ApplicationContext.Core, appUi, window, file, selectedFolder, null, true);
-        //    };
+        private static string MakeUniqueFileName(INewDownloadDialog window, string fileName)
+        {
+            try
+            {
+                fileName = FileHelper.SanitizeFileName(fileName) ?? string.Empty;
+                if (string.IsNullOrEmpty(fileName))
+                {
+                    return fileName;
+                }
+                if (Config.Instance.FileConflictResolution != FileConflictResolution.AutoRename)
+                {
+                    return fileName;
+                }
+                return FileHelper.GetUniqueFileName(fileName, GetDownloadFolder(window, fileName));
+            }
+            catch (Exception ex)
+            {
+                Log.Debug(ex, "Failed to make file name unique");
+                return fileName;
+            }
+        }
 
-        //    window.ShowWindow();
-        //}
+        private static void SetAutoFileName(INewDownloadDialog window, DownloadDialogState state,
+            string baseName, bool force)
+        {
+            if (string.IsNullOrEmpty(baseName))
+            {
+                return;
+            }
+            if (!force && !string.IsNullOrEmpty(window.SelectedFileName)
+                && !string.Equals(window.SelectedFileName, state.AutoFileName, StringComparison.Ordinal))
+            {
+                // The user already edited the auto-filled name; keep their text.
+                return;
+            }
+            var unique = MakeUniqueFileName(window, baseName);
+            state.BaseFileName = baseName;
+            state.AutoFileName = unique;
+            if (!string.Equals(window.SelectedFileName, unique, StringComparison.Ordinal))
+            {
+                window.SelectedFileName = unique;
+            }
+        }
+
+        private static void RefreshUniqueFileName(INewDownloadDialog window, DownloadDialogState state)
+        {
+            if (state.Closed || string.IsNullOrEmpty(state.BaseFileName))
+            {
+                return;
+            }
+            if (!string.Equals(window.SelectedFileName, state.AutoFileName, StringComparison.Ordinal))
+            {
+                // Never overwrite a name the user typed.
+                return;
+            }
+            var unique = MakeUniqueFileName(window, state.BaseFileName);
+            state.AutoFileName = unique;
+            if (!string.Equals(window.SelectedFileName, unique, StringComparison.Ordinal))
+            {
+                window.SelectedFileName = unique;
+            }
+        }
+
+        private static void CancelProbe(DownloadDialogState state)
+        {
+            try
+            {
+                state.UrlProbeCts?.Cancel();
+            }
+            catch { }
+        }
+
+        private static void ScheduleUrlProbe(INewDownloadDialog window, DownloadDialogState state,
+            Message? message)
+        {
+            CancelProbe(state);
+            var cts = new CancellationTokenSource();
+            state.UrlProbeCts = cts;
+            var url = window.Url;
+            var proxy = window.Proxy ?? Config.Instance.Proxy;
+            var authentication = window.Authentication;
+
+            Task.Run(async () =>
+            {
+                try
+                {
+                    await Task.Delay(UrlProbeDelayMs, cts.Token).ConfigureAwait(false);
+                    if (cts.IsCancellationRequested)
+                    {
+                        return;
+                    }
+                    var serverName = ProbeServerFileName(url, message, authentication, proxy, cts.Token);
+                    if (string.IsNullOrEmpty(serverName))
+                    {
+                        return;
+                    }
+                    window.Invoke(() =>
+                    {
+                        try
+                        {
+                            if (state.Closed || cts.IsCancellationRequested)
+                            {
+                                return;
+                            }
+                            if (!string.Equals(window.Url, url, StringComparison.Ordinal))
+                            {
+                                return;
+                            }
+                            SetAutoFileName(window, state, serverName!, false);
+                        }
+                        catch (Exception ex)
+                        {
+                            Log.Debug(ex, "Failed to apply probed file name");
+                        }
+                    });
+                }
+                catch (OperationCanceledException) { }
+                catch (Exception ex)
+                {
+                    Log.Debug(ex, "Failed to probe file name for " + url);
+                }
+            });
+        }
+
+        private static string? ProbeServerFileName(string url, Message? message,
+            AuthenticationInfo? authentication, ProxyInfo? proxy, CancellationToken cancellationToken)
+        {
+            try
+            {
+                if (!Helpers.IsUriValid(url))
+                {
+                    return null;
+                }
+                using var client = HttpClientFactory.NewHttpClient(proxy);
+                client.Timeout = TimeSpan.FromSeconds(UrlProbeTimeoutSeconds);
+                var request = client.CreateGetRequest(new Uri(url),
+                    message?.RequestHeaders, message?.Cookies, authentication);
+                using var registration = cancellationToken.Register(() =>
+                {
+                    try
+                    {
+                        request.Abort();
+                    }
+                    catch { }
+                });
+                using var response = client.Send(request);
+                if (cancellationToken.IsCancellationRequested)
+                {
+                    return null;
+                }
+                var name = response.ContentDispositionFileName;
+                if (!string.IsNullOrWhiteSpace(name))
+                {
+                    return FileHelper.SanitizeFileName(name);
+                }
+                return null;
+            }
+            catch (Exception ex)
+            {
+                Log.Debug(ex, "Failed to probe server file name");
+                return null;
+            }
+        }
 
         private static void OnDownloadClicked(INewDownloadDialog window,
-            string fileName, string? selectedFolder, Message message, bool startImmediately, string? queueId = null)
+            string fileName, string? selectedFolder, Message? message, bool startImmediately, string? queueId = null)
         {
-
             if (!Helpers.IsUriValid(window.Url))
             {
                 window.ShowMessageBox(TextResource.GetText("MSG_INVALID_URL"));
@@ -161,8 +358,29 @@ namespace XDM.Core.UI
                 return;
             }
 
+            var userEditedName = !string.Equals(window.SelectedFileName, fileName, StringComparison.Ordinal);
+            var selectedFileName = FileHelper.SanitizeFileName(window.SelectedFileName) ?? string.Empty;
+            if (string.IsNullOrEmpty(selectedFileName))
+            {
+                window.ShowMessageBox(TextResource.GetText("MSG_NO_FILE"));
+                return;
+            }
+
+            if (Config.Instance.FileConflictResolution == FileConflictResolution.AutoRename)
+            {
+                var folder = selectedFolder;
+                if (string.IsNullOrEmpty(folder))
+                {
+                    folder = FileHelper.GetDownloadFolderByFileName(selectedFileName);
+                }
+                if (!string.IsNullOrEmpty(folder))
+                {
+                    selectedFileName = FileHelper.GetUniqueFileName(selectedFileName, folder);
+                }
+            }
+
             var contentLength = 0L;
-            var header = message?.GetResponseHeaderFirstValue("Content-Length") ?? message?.GetResponseHeaderFirstValue("content-length");// message?.ResponseHeaders?.Keys.Where(key => key.Equals("content-length", StringComparison.InvariantCultureIgnoreCase));
+            var header = message?.GetResponseHeaderFirstValue("Content-Length") ?? message?.GetResponseHeaderFirstValue("content-length");
             if (!string.IsNullOrEmpty(header))
             {
                 try
@@ -180,35 +398,11 @@ namespace XDM.Core.UI
                     Cookies = message?.Cookies,
                     ContentLength = contentLength
                 },
-                FileHelper.SanitizeFileName(window.SelectedFileName),
-                window.SelectedFileName != fileName ? FileNameFetchMode.None : FileNameFetchMode.FileNameAndExtension,
+                selectedFileName,
+                userEditedName ? FileNameFetchMode.None : FileNameFetchMode.FileNameAndExtension,
                 selectedFolder,
                 startImmediately,
                 window.Authentication, window.Proxy ?? Config.Instance.Proxy, queueId, false);
-
-            //var http = new SingleSourceHTTPDownloader(new SingleSourceHTTPDownloadInfo
-            //{
-            //    Uri = window.Url,
-            //    Headers = message?.RequestHeaders,
-            //    Cookies = message?.Cookies,
-            //    ContentLength = contentLength
-            //});
-
-            //if (window.File != fileName)
-            //{
-            //    http.SetFileName(FileHelper.SanitizeFileName(window.File), FileNameFetchMode.None);
-            //}
-            //else
-            //{
-            //    http.SetFileName(FileHelper.SanitizeFileName(window.File), FileNameFetchMode.FileNameAndExtension);
-            //}
-
-            //if (window.FolderSelectionMode == FolderSelectionMode.Manual)
-            //{
-            //    http.SetTargetDirectory(selectedFolder);
-            //}
-
-            //ApplicationContext.Core.StartDownload(http, startImmediately);
 
             window.DisposeWindow();
         }

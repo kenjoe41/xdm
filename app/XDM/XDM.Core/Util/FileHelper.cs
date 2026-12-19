@@ -119,15 +119,32 @@ namespace XDM.Core.Util
         public static string GetUniqueFileName(string file, string folder)
         {
             var path = Path.Combine(folder, file);
+            if (!File.Exists(path) && !Directory.Exists(path))
+            {
+                return file;
+            }
+
             var name = Path.GetFileNameWithoutExtension(file);
             var ext = Path.GetExtension(file);
-            var count = 0;
-            while (File.Exists(path))
+            var suffixMatch = Regex.Match(name, @"^(.*) \((\d+)\)$");
+            var start = 1;
+            if (suffixMatch.Success)
+            {
+                name = suffixMatch.Groups[1].Value;
+                if (!int.TryParse(suffixMatch.Groups[2].Value, out start))
+                {
+                    start = 1;
+                }
+            }
+
+            var count = start;
+            do
             {
                 count++;
-                path = Path.Combine(folder, name + "_" + count + ext);
+                path = Path.Combine(folder, name + " (" + count + ")" + ext);
             }
-            return count == 0 ? file : name + "_" + count + ext;
+            while (File.Exists(path) || Directory.Exists(path));
+            return name + " (" + count + ")" + ext;
         }
 
         public static string GetFileNameFromQuote(string text)
