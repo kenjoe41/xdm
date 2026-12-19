@@ -1,0 +1,197 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+if [[ $# -lt 3 || $# -gt 4 ]]; then
+    echo "usage: $0 <version> <publish-dir> <output-dir> [formats]" >&2
+    echo "formats: space-separated list from: tar deb rpm arch (default: all)" >&2
+    exit 2
+fi
+
+VERSION="$1"
+PUBLISH_DIR_IN="$2"
+OUT_DIR_IN="$3"
+FORMATS="${4:-tar deb rpm arch}"
+
+if [[ ! "$VERSION" =~ ^[A-Za-z0-9._+]+$ ]]; then
+    echo "Unsupported version '$VERSION': use only letters, digits, '.', '_' and '+'" >&2
+    exit 1
+fi
+
+if [[ ! -x "$PUBLISH_DIR_IN/xdm-app" ]]; then
+    echo "Expected a published executable at $PUBLISH_DIR_IN/xdm-app" >&2
+    exit 1
+fi
+
+REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+DESKTOP_FILE="$REPO_ROOT/app/packaging/deb/usr/share/applications/xdm-app.desktop"
+if [[ ! -f "$DESKTOP_FILE" ]]; then
+    echo "Missing desktop file: $DESKTOP_FILE" >&2
+    exit 1
+fi
+if [[ ! -f "$REPO_ROOT/LICENSE" ]]; then
+    echo "Missing license file: $REPO_ROOT/LICENSE" >&2
+    exit 1
+fi
+
+PUBLISH_DIR="$(cd "$PUBLISH_DIR_IN" && pwd)"
+mkdir -p "$OUT_DIR_IN"
+OUT_DIR="$(cd "$OUT_DIR_IN" && pwd)"
+WORK="$(mktemp -d)"
+trap 'rm -rf "$WORK"' EXIT
+
+MAINTAINER="kenjoe41 <kenjoe41@users.noreply.github.com>"
+HOMEPAGE="https://github.com/kenjoe41/xdm"
+DESCRIPTION="Open source download accelerator and video downloader"
+
+require_tool() {
+    if ! command -v "$1" >/dev/null 2>&1; then
+        echo "Missing required tool: $1" >&2
+        exit 1
+    fi
+}
+
+stage_installation() {
+    local root="$1"
+    local package_extension="$2"
+
+    mkdir -p "$root/opt/xdman" "$root/usr/bin" "$root/usr/share/applications"
+    cp -a "$PUBLISH_DIR/." "$root/opt/xdman/"
+    rm -f "$root/opt/xdman/source_pkg" "$root/opt/xdman/source_pkg.txt"
+    printf 'xdman_gtk|%s\n' "$package_extension" > "$root/opt/xdman/source_pkg.txt"
+    install -m 0644 "$REPO_ROOT/LICENSE" "$root/opt/xdman/LICENSE"
+    # The repository copy has CRLF line endings; keep the installed desktop
+    # file LF-only.
+    sed 's/\r$//' "$DESKTOP_FILE" > "$root/usr/share/applications/xdm-app.desktop"
+    sed 's/\r$//' "$DESKTOP_FILE" > "$root/opt/xdman/xdm-app.desktop"
+    chmod 0644 "$root/usr/share/applications/xdm-app.desktop" "$root/opt/xdman/xdm-app.desktop"
+
+    cat > "$root/usr/bin/xdman" <<'EOF'
+#!/bin/bash
+export GTK_USE_PORTAL=1
+exec /opt/xdman/xdm-app "$@"
+EOF
+    chmod 0755 "$root/usr/bin/xdman" "$root/opt/xdman/xdm-app"
+    if [[ -f "$root/opt/xdman/createdump" ]]; then
+        chmod 0755 "$root/opt/xdman/createdump"
+    fi
+}
+
+build_tar() {
+    require_tool tar
+    local name="xdm-app-${VERSION}-linux-x64"
+    local root="$WORK/tar/$name"
+    mkdir -p "$root"
+    cp -a "$PUBLISH_DIR/." "$root/"
+    install -m 0644 "$REPO_ROOT/LICENSE" "$root/LICENSE"
+    printf 'xdman_gtk|.tar.gz\n' > "$root/source_pkg.txt"
+    chmod 0755 "$root/xdm-app"
+    if [[ -f "$root/createdump" ]]; then
+        chmod 0755 "$root/createdump"
+    fi
+    tar -C "$WORK/tar" -czf "$OUT_DIR/$name.tar.gz" "$name"
+}
+
+build_deb() {
+    require_tool dpkg-deb
+    local root="$WORK/deb/xdman_gtk_${VERSION}_amd64"
+    stage_installation "$root" ".deb"
+    mkdir -p "$root/DEBIAN"
+    local installed_size
+    installed_size="$(du -sk "$root/opt" "$root/usr" | awk '{ sum += $1 } END { print sum }')"
+    cat > "$root/DEBIAN/control" <<EOF
+Package: xdman
+Version: ${VERSION}
+Architecture: amd64
+Installed-Size: ${installed_size}
+Depends: libgtk-3-0 (>= 3.22.11)
+Recommends: ffmpeg
+Maintainer: ${MAINTAINER}
+Homepage: ${HOMEPAGE}
+Description: ${DESCRIPTION}.
+ Open source download accelerator and video downloader. Supports HTTP,
+ HTTPS, FTP and video downloads.
+EOF
+    dpkg-deb --build --root-owner-group -Z xz "$root" "$OUT_DIR/xdman_gtk_${VERSION}_amd64.deb"
+}
+
+build_rpm() {
+    require_tool rpmbuild
+    local root="$WORK/rpm/xdman_gtk-${VERSION}-1.x86_64"
+    stage_installation "$root" ".rpm"
+    local topdir="$WORK/rpmbuild"
+    mkdir -p "$topdir/BUILD" "$topdir/BUILDROOT" "$topdir/RPMS" "$topdir/SOURCES" "$topdir/SPECS" "$topdir/SRPMS"
+    cat > "$topdir/SPECS/xdman_gtk.spec" <<EOF
+%global debug_package %{nil}
+Name: xdman_gtk
+Version: ${VERSION}
+Release: 1
+Summary: ${DESCRIPTION}
+License: GPLv2
+URL: ${HOMEPAGE}
+Requires: gtk3 >= 3.22
+Recommends: ffmpeg
+AutoReqProv: no
+
+%description
+${DESCRIPTION}. Supports HTTP, HTTPS, FTP and video downloads.
+
+%install
+rm -rf %{buildroot}
+mkdir -p %{buildroot}
+cp -a ${root}/. %{buildroot}/
+
+%files
+/opt/xdman
+/usr/bin/xdman
+/usr/share/applications/xdm-app.desktop
+EOF
+    rpmbuild -bb --define "_topdir ${topdir}" "$topdir/SPECS/xdman_gtk.spec"
+    cp "$topdir/RPMS/x86_64/xdman_gtk-${VERSION}-1.x86_64.rpm" "$OUT_DIR/"
+}
+
+build_arch() {
+    require_tool tar
+    require_tool zstd
+    local pkgname="xdman_gtk"
+    local root="$WORK/arch/${pkgname}-${VERSION}-1-x86_64"
+    stage_installation "$root" ".pkg.tar.zst"
+    local builddate size
+    builddate="$(date +%s)"
+    size="$(du -sb "$root/opt" "$root/usr" | awk '{ sum += $1 } END { print sum }')"
+    cat > "$root/.PKGINFO" <<EOF
+# Generated by xdm CI
+pkgname = ${pkgname}
+pkgbase = ${pkgname}
+pkgver = ${VERSION}-1
+pkgdesc = ${DESCRIPTION}
+url = ${HOMEPAGE}
+builddate = ${builddate}
+packager = ${MAINTAINER}
+size = ${size}
+arch = x86_64
+license = GPL-2.0-only
+depend = gtk3
+optdepend = ffmpeg
+EOF
+    (
+        cd "$root"
+        tar --owner=0 --group=0 --numeric-owner --zstd -cf \
+            "$OUT_DIR/${pkgname}-${VERSION}-1-x86_64.pkg.tar.zst" \
+            .PKGINFO opt usr
+    )
+}
+
+for format in $FORMATS; do
+    case "$format" in
+        tar) build_tar ;;
+        deb) build_deb ;;
+        rpm) build_rpm ;;
+        arch) build_arch ;;
+        *)
+            echo "Unknown package format: $format" >&2
+            exit 2
+            ;;
+    esac
+done
+
+ls -lh "$OUT_DIR"
