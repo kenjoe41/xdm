@@ -126,25 +126,26 @@ namespace XDM.Core.Util
 
             var name = Path.GetFileNameWithoutExtension(file);
             var ext = Path.GetExtension(file);
-            var suffixMatch = Regex.Match(name, @"^(.*) \((\d+)\)$");
-            var start = 1;
+            var count = 1;
+            var suffixMatch = Regex.Match(name, @"^(.*)_(\d+)$");
             if (suffixMatch.Success)
             {
                 name = suffixMatch.Groups[1].Value;
-                if (!int.TryParse(suffixMatch.Groups[2].Value, out start))
+                if (int.TryParse(suffixMatch.Groups[2].Value, out var number))
                 {
-                    start = 1;
+                    count = number + 1;
                 }
             }
 
-            var count = start;
+            string candidate;
             do
             {
+                candidate = name + "_" + count + ext;
+                path = Path.Combine(folder, candidate);
                 count++;
-                path = Path.Combine(folder, name + " (" + count + ")" + ext);
             }
             while (File.Exists(path) || Directory.Exists(path));
-            return name + " (" + count + ")" + ext;
+            return candidate;
         }
 
         public static string GetFileNameFromQuote(string text)

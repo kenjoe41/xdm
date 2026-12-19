@@ -14,6 +14,9 @@ env:
   DOTNET_NOLOGO: true
   DOTNET_CLI_TELEMETRY_OPTOUT: true
   DOTNET_SKIP_FIRST_TIME_EXPERIENCE: true
+  # Do not invent a new version for every small change. Non-tag builds keep
+  # this base version; only pushing a v* release tag changes the version.
+  BASE_VERSION: '8.0.29'
 
 jobs:
   linux:
@@ -30,7 +33,7 @@ jobs:
           if [ "${GITHUB_REF_TYPE}" = "tag" ]; then
             version="${GITHUB_REF_NAME#v}"
           else
-            version="8.0.29.dev.${GITHUB_SHA::7}"
+            version="${BASE_VERSION}"
           fi
           echo "version=${version}" >> "$GITHUB_OUTPUT"
 
@@ -73,7 +76,7 @@ jobs:
           if ($env:GITHUB_REF_TYPE -eq "tag") {
             $version = $env:GITHUB_REF_NAME -replace '^v', ''
           } else {
-            $version = "8.0.29.dev." + $env:GITHUB_SHA.Substring(0, 7)
+            $version = $env:BASE_VERSION
           }
           Add-Content -Path $env:GITHUB_OUTPUT -Value "version=$version"
 
